@@ -1,4 +1,4 @@
-# SEQREF-V07XRF v0.3 -- scripts.v07xr.v07xr_figs
+# SEQREF-V07XRF v0.4 -- scripts.v07xr.v07xr_figs
 # LIFETIME: KEEP
 # =============================================================================
 # Purpose: M8 of SEQREF-MRI-V07XR-IMPL v0.2 (LudWiki 278): paper outputs
@@ -20,6 +20,10 @@
 #   fallback or placeholder output. Undefined cosines are counted, not drawn.
 #
 # Changelog
+#   v0.4 (2026-12-01): G1 follow-up (before the G6 seal) -- Table 1 reports
+#     chain parameters and chain latency PER SEED (was: first seed's
+#     parameters, seed-mean latency) and a per-seed selection column;
+#     parent-only selections are marked "*" with a footnote.
 #   v0.3 (2026-12-01): Table 1 training-time column states that it
 #     includes validation and checkpoint I/O (M7 v0.3 timing source).
 #   v0.2 (2026-12-01): fourth review -- end-of-fit panels share one error
@@ -49,7 +53,7 @@ from seqref_mri.scripts.v07xr import v07xr_manifest as M1  # noqa: E402
 from seqref_mri.scripts.v07xr import v07xr_train as TR  # noqa: E402
 
 __abbr__ = "SEQREF-V07XRF"
-__version__ = "0.3"
+__version__ = "0.4"
 logger = logging.getLogger(__name__)
 
 ARM_COLOR = {"nsf_alone": "#257de0", "rnvp_alone": "#f47230",
@@ -254,7 +258,8 @@ def table1(summ: dict, out: Path) -> str:
     cost = summ["cost"]["runs"]
     hdr = (["method", "PSNR", "SSIM", "NMSE_u", "dPSNR vs parent",
             "dPSNR vs NSF"] + [f"PSNR s{s}" for s in seeds]
-           + ["params chain (M)", "chain ms/case", "epochs (per seed)",
+           + ["selected (per seed)", "params chain M (per seed)",
+              "chain ms/case (per seed)", "epochs (per seed)",
               "train wall h (sum; incl. val + checkpoint I/O)"])
     lines = ["| " + " | ".join(hdr) + " |",
              "|" + "---|" * len(hdr)]
@@ -275,12 +280,23 @@ def table1(summ: dict, out: Path) -> str:
         cells += [f"{r['per_seed_psnr'][s]:.3f}" for s in seeds]
         cr = [cost[arm][s] for s in seeds]
         walls = [c["train_wall_s"] for c in cr]
-        cells += [f"{cr[0]['params_chain'] / 1e6:.1f}",
-                  f"{np.mean([c['chain_ms_per_case'] for c in cr]):.1f}",
+
+        def per_seed(fn):
+            return " / ".join(
+                f"s{s}: {fn(c)}{'*' if c['selected'] == TR.PARENT_ONLY else ''}"
+                for s, c in zip(seeds, cr))
+        cells += [per_seed(lambda c: "parent-only"
+                           if c["selected"] == TR.PARENT_ONLY
+                           else f"epoch {c['selected']}"),
+                  per_seed(lambda c: f"{c['params_chain'] / 1e6:.1f}"),
+                  per_seed(lambda c: f"{c['chain_ms_per_case']:.1f}"),
                   "/".join(str(c["epochs"]) for c in cr),
                   ("n/a" if None in walls else f"{sum(walls) / 3600:.3f}")]
         lines.append("| " + " | ".join(cells) + " |")
     lines.append("")
+    lines.append("* parent-only selection: the deployed chain is the frozen "
+                 "NSF parent (parameters = parent); its measured latency "
+                 "includes the residual wrapper (parent evaluated twice).")
     lines.append(f"Cost: {summ['cost']['device']}, batch "
                  f"{summ['cost']['batch']}, threads "
                  f"{summ['cost']['cpu_threads']}; "

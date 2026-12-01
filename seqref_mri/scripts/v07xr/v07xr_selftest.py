@@ -1,4 +1,4 @@
-# SEQREF-V07XRST v0.9 -- scripts.v07xr.v07xr_selftest
+# SEQREF-V07XRST v0.10 -- scripts.v07xr.v07xr_selftest
 # LIFETIME: KEEP
 # =============================================================================
 # Purpose: T1 of SEQREF-MRI-V07XR-IMPL v0.2 (LudWiki 278). Synthetic tests,
@@ -157,9 +157,17 @@
 #      NLL refused (METRIC_NON_FINITE); v0.6: finite inputs whose NMSE
 #      ratio overflows (tiny reference energy, large error) are refused
 #      (METRIC_NON_FINITE), not returned as inf.
+#   D2 (v0.10) M8 Table 1 on a declared fixture summary with mixed seeds
+#      (rnvp_on_nsf: s101 parent-only, s202 learned epoch 7): per-seed
+#      parameters (256.6* / 289.5), latency and selection, "*" footnote;
+#      no first-seed-only value. Formatting fixture only: numbers are set,
+#      not measured.
 # CONVENTION: logger.error + V07XRSTError(code); exit 0 PASS / 2 failure.
 #   No fallback, no mock, no placeholder, no silent pass.
 # Changelog
+#   v0.10 (2026-12-01): D2 -- Table 1 with mixed seeds (one parent-only,
+#     one learned child) reports per-seed chain parameters, latency and
+#     selection, and marks the parent-only seed (M8 v0.4).
 #   v0.9 (2026-12-01): fifth review -- C12 production probe validation,
 #     C13 streamed probe == list probe and parameter-integrity refusal;
 #     E8 checks the epoch time through the checkpoint commit.
@@ -203,7 +211,7 @@ from seqref_mri.src import free_flow_runtime as ffr
 
 logger = logging.getLogger("seqref_mri.v07xr_selftest")
 
-__version__ = "0.9"
+__version__ = "0.10"
 __abbr__ = "SEQREF-V07XRST"
 
 PARTS = ("g0a", "g0b", "g0c", "g0d", "g0e")
@@ -1255,6 +1263,55 @@ def run_g0d() -> None:
                  MT.V07XRMTError, "METRIC_NON_FINITE")
     logger.info("[%s] D1 PASS: refiner diagnostics, error-change identity, "
                 "undefined cosines, NMSE and non-finite refusal", __abbr__)
+    d2_table_mixed_seeds()
+
+
+def d2_table_mixed_seeds() -> None:
+    """Declared formatting fixture (values set, not measured)."""
+    from seqref_mri.scripts.v07xr import v07xr_figs as FG
+    from seqref_mri.scripts.v07xr import v07xr_train as TR
+    seeds = [101, 202]
+    par, rnvp, nsfc = 256_600_000, 32_900_000, 256_700_000
+
+    def run(sel, chain, ms, child):
+        return {"selected": sel, "params_chain": chain, "params_parent":
+                par if child else 0, "params_trainable": child or chain,
+                "chain_ms_per_case": ms, "epochs": 10, "train_wall_s": 36.0}
+    cost = {"nsf_alone": {str(s): run(9, par, 100.0, 0) for s in seeds},
+            "rnvp_alone": {str(s): run(8, rnvp, 40.0, 0) for s in seeds},
+            "rnvp_on_nsf": {"101": run(TR.PARENT_ONLY, par, 210.0, rnvp),
+                            "202": run(7, par + rnvp, 150.0, rnvp)},
+            "nsf_on_nsf": {str(s): run(5, par + nsfc, 220.0, nsfc)
+                           for s in seeds}}
+    row = {"psnr": 30.0, "ssim": 0.8, "per_seed_psnr": {"101": 30.0,
+           "202": 30.0}, "nmse_u": {"mean": 0.1, "n_undefined": 0},
+           "delta_vs_parent_db": None, "delta_vs_nsf_db": 0.0}
+    summ = {"seeds": seeds, "table1": {"zero_fill": {"psnr": 20.0,
+                                                     "ssim": 0.5},
+                                       **{a: dict(row) for a in TR.ARMS}},
+            "cost": {"runs": cost, "device": "fixture", "batch": 32,
+                     "cpu_threads": 1, "definition": "fixture"},
+            "contrasts": {}}
+    out = Path(tempfile.mkdtemp(prefix="v07xr_d2_"))
+    try:
+        FG.table1(summ, out)
+        t = (out / "table1.md").read_text()
+        line = [x for x in t.splitlines() if x.startswith("| NSF + RealNVP |")]
+        check(len(line) == 1, "D2_ROW", t)
+        cells = [c.strip() for c in line[0].strip("|").split("|")]
+        check("s101: 256.6* / s202: 289.5" in cells and
+              "s101: 210.0* / s202: 150.0" in cells and
+              "s101: parent-only* / s202: epoch 7" in cells,
+              "D2_PER_SEED", str(cells))
+        check(any(x.startswith("* parent-only selection") for x in
+                  t.splitlines()), "D2_FOOTNOTE", t)
+        nsf = [x for x in t.splitlines() if x.startswith("| NSF |")][0]
+        check("*" not in nsf, "D2_NO_FALSE_MARK", nsf)
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+    logger.info("[%s] D2 PASS: mixed-seed Table 1 row reports per-seed "
+                "parameters, latency and selection; parent-only seed "
+                "marked", __abbr__)
 
 
 # ---------------------------------------------------------------------------
