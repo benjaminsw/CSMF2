@@ -1,4 +1,4 @@
-# SEQREF-V07XRST v0.10 -- scripts.v07xr.v07xr_selftest
+# SEQREF-V07XRST v0.11 -- scripts.v07xr.v07xr_selftest
 # LIFETIME: KEEP
 # =============================================================================
 # Purpose: T1 of SEQREF-MRI-V07XR-IMPL v0.2 (LudWiki 278). Synthetic tests,
@@ -162,9 +162,29 @@
 #      parameters (256.6* / 289.5), latency and selection, "*" footnote;
 #      no first-seed-only value. Formatting fixture only: numbers are set,
 #      not measured.
+# g2 checks (v07xr_implcheck; registered impl_selftest bodies, CPU):
+#   H1 A6 and A7 (registered bodies) pass inside the scoped builder swap
+#      with the calibrated-style bound B=5.229143865574003: exactly one
+#      builder call each, init seed ffr.MODEL_INIT_SEED, B on all 6 layers,
+#      the three FreeFlowModel group methods bound on the probe; the
+#      original ffr.build_model is restored after each. A1 and A10 pass
+#      on a V07XR-built context model.
+#   H2 a model whose layers carry another bound is refused
+#      (IMPLCHECK_BOUND).
+#   H3 a check failing inside the swap (A6 with the registered NaN
+#      injection) surfaces as CLASS_A_A6_NON_FINITE and the original
+#      builder is restored.
+#   H4 a scoped check that never calls the builder is refused
+#      (IMPLCHECK_BUILDER_CALLS).
+#   H5 a wrong calibration hash is refused before any check runs.
+#   Fixture-bound checks (A2-A5, A8, A9) need the registered P3 parent and
+#   real data: host only.
 # CONVENTION: logger.error + V07XRSTError(code); exit 0 PASS / 2 failure.
 #   No fallback, no mock, no placeholder, no silent pass.
 # Changelog
+#   v0.11 (2026-12-01): part g2 (H1-H5) for the G2 Class-A checker
+#     v07xr_implcheck v0.1 (scoped builder swap, A6 group binding, bound
+#     check, restoration after failure, calibration binding).
 #   v0.10 (2026-12-01): D2 -- Table 1 with mixed seeds (one parent-only,
 #     one learned child) reports per-seed chain parameters, latency and
 #     selection, and marks the parent-only seed (M8 v0.4).
@@ -211,10 +231,10 @@ from seqref_mri.src import free_flow_runtime as ffr
 
 logger = logging.getLogger("seqref_mri.v07xr_selftest")
 
-__version__ = "0.10"
+__version__ = "0.11"
 __abbr__ = "SEQREF-V07XRST"
 
-PARTS = ("g0a", "g0b", "g0c", "g0d", "g0e")
+PARTS = ("g0a", "g0b", "g0c", "g0d", "g0e", "g2")
 REL_TOL = 1e-10
 TRAIN_REL = "knee_singlecoil_train/singlecoil_train"
 VAL_REL = "knee_singlecoil_val/singlecoil_val"
@@ -1558,6 +1578,91 @@ def run_g0e(keep: Path | None = None) -> None:
         shutil.rmtree(root, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------
+# g2 checks (v07xr_implcheck)
+# ---------------------------------------------------------------------------
+G2_B = 5.229143865574003
+
+
+def run_g2() -> None:
+    from seqref_mri.scripts.v07xr import v07xr_implcheck as IC
+    IST = IC._ist()
+    original = IC.ffr.build_model
+    calls = []
+    # H1
+    ev6 = IC.run_check("a6_micro_training", IST.a6_micro_training, {}, G2_B,
+                       calls)
+    check(IC.ffr.build_model is original, "H1_RESTORED_A6", "")
+    ctx = {"model": IC.build_nsf(G2_B, "context model")}
+    ctx["model"].eval()
+    ev7 = IC.run_check("a7_mask_reachability", IST.a7_mask_reachability,
+                       ctx, G2_B, calls)
+    check(IC.ffr.build_model is original, "H1_RESTORED_A7", "")
+    check([c["check"] for c in calls] == ["a6_micro_training",
+                                          "a7_mask_reachability"]
+          and all(c["init_seed"] == IC.ffr.MODEL_INIT_SEED
+                  and c["B_all_layers"] == G2_B and c["n_layers"] == 6
+                  for c in calls), "H1_CALLS", str(calls))
+    check(ev6["nll_trace"][-1] < ev6["nll_trace"][0]
+          and ev6["nsf_max_update"] > 0
+          and ev6["conditioning_max_update"] > 0, "H1_A6", str(ev6)[:300])
+    check(ev7["mask_grad_norm"] > 0, "H1_A7", str(ev7))
+    ev1 = IC.run_check("a1_finiteness", IST.a1_finiteness, ctx, G2_B, calls)
+    IC.run_check("a10_packing", IST.a10_packing, ctx, G2_B, calls)
+    check(len(calls) == 2, "H1_UNSCOPED_NO_SWAP", str(len(calls)))
+    logger.info("[%s] H1 PASS: A6 (NLL %.4g -> %.4g) and A7 (mask grad "
+                "%.3g) pass in the scoped swap with B on all layers and "
+                "the registered group methods; builder restored; A1, A10 "
+                "pass; A1 %s", __abbr__, ev6["nll_trace"][0],
+                ev6["nll_trace"][-1], ev7["mask_grad_norm"],
+                str(ev1)[:80])
+    # H2
+    other = MD_build_alt(IC)
+    expect_error(lambda: IC.check_bound(other, G2_B, "alt"),
+                 IC.V07XRICError, "IMPLCHECK_BOUND")
+    _free(other)
+    logger.info("[%s] H2 PASS: wrong bound refused", __abbr__)
+    # H3
+    expect_error(lambda: IC.run_check(
+        "a6_micro_training",
+        lambda c: IST._a6_run(IST.A6_LR, inject_nan=True), {}, G2_B, []),
+        IC.V07XRICError, "CLASS_A_A6_NON_FINITE")
+    check(IC.ffr.build_model is original, "H3_RESTORED", "")
+    logger.info("[%s] H3 PASS: failure inside the swap surfaces typed; "
+                "builder restored", __abbr__)
+    # H4
+    expect_error(lambda: IC.run_check("a7_mask_reachability",
+                                      lambda c: {}, ctx, G2_B, []),
+                 IC.V07XRICError, "IMPLCHECK_BUILDER_CALLS")
+    check(IC.ffr.build_model is original, "H4_RESTORED", "")
+    _free(ctx)
+    logger.info("[%s] H4 PASS: scoped check without a builder call "
+                "refused", __abbr__)
+    # H5
+    root = Path(tempfile.mkdtemp(prefix="v07xr_g2_"))
+    try:
+        w = make_world(root)
+        man = s1_s2_manifest(w, root / "split")
+        _, csha, _ = _calib(w, root / "split", man["digest"],
+                            root / "calib")
+        expect_error(lambda: IC.run(
+            root / "split" / M1.SPLIT_FILE, man["digest"],
+            root / "calib" / M2.FACTS_FILE, "0" * 64, str(w["data"]),
+            root / "ic"), IC.V07XRICError,
+            "IMPLCHECK_INPUT_CALIB_HASH_MISMATCH")
+        check(not (root / "ic").exists(), "H5_NOTHING_WRITTEN", "")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    logger.info("[%s] H5 PASS: wrong calibration hash refused before any "
+                "check", __abbr__)
+
+
+def MD_build_alt(IC):
+    from seqref_mri.scripts.v07xr import v07xr_models as MD
+    return MD.build_flow("nsf", "standalone",
+                         init_seed=IC.ffr.MODEL_INIT_SEED, spline_b=5.0)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="v07xr_selftest")
     ap.add_argument("--part", choices=PARTS, required=True)
@@ -1576,6 +1681,8 @@ def main(argv=None) -> int:
             run_g0c()
         elif a.part == "g0d":
             run_g0d()
+        elif a.part == "g2":
+            run_g2()
         elif a.part == "g0e":
             run_g0e(Path(a.keep_figs) if a.keep_figs else None)
         print(f"PASS {__abbr__} v{__version__} part {a.part}")

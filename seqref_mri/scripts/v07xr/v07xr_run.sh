@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SEQREF-V07XRSH v0.1 -- scripts/v07xr/v07xr_run.sh
+# SEQREF-V07XRSH v0.2 -- scripts/v07xr/v07xr_run.sh
 # LIFETIME: KEEP
 # =============================================================================
 # Purpose: L of SEQREF-MRI-V07XR-IMPL v0.2 (LudWiki 278): host launcher for
@@ -17,6 +17,7 @@
 #     dryrun OUT                  A3 synthetic end-to-end
 #     manifest V02_DIR OUT_DIR    M1 build (G2)
 #     calib SPLIT SHA DATA P0S OUT_DIR       M2 (G2)
+#     implcheck SPLIT SHA CALIB CALIB_SHA DATA OUT  G2 Class-A rerun (v0.2)
 #     probe CONFIG RECORD         lambda probe record (G3 / G4b)
 #     timing CONFIG SCRATCH OUT   P one-epoch preflight (G3)
 #     train CONFIG                M5 fit or resume (G4 / G5)
@@ -27,6 +28,8 @@
 #   No fallback: unknown steps or wrong argument counts exit 2.
 #
 # Changelog
+#   v0.2 (2026-12-01): `implcheck` step (G2 Class-A rerun against the
+#     V07XR calibration; refuses a dirty tree).
 #   v0.1 (2026-12-01): initial launcher.
 # =============================================================================
 set -euo pipefail
@@ -64,6 +67,10 @@ case "${STEP}" in
              CMD=("${PY}" -m "${M}.v07xr_calib" --split-manifest "$1" \
                   --split-sha256 "$2" --data-root "$3" --p0s-facts "$4" \
                   --out-dir "$5") ;;
+  implcheck) need $# 6; clean_tree
+             CMD=("${PY}" -m "${M}.v07xr_implcheck" --split-manifest "$1" \
+                  --split-sha256 "$2" --calib-facts "$3" --calib-sha256 "$4" \
+                  --data-root "$5" --out-dir "$6") ;;
   probe)     need $# 2; clean_tree
              CMD=("${PY}" -m "${M}.v07xr_train" --mode probe --config "$1" \
                   --probe-out "$2") ;;
@@ -92,7 +99,7 @@ esac
 mkdir -p "${LOGDIR}"
 LOG="${LOGDIR}/${STEP}_$(date -u +%Y%m%dT%H%M%SZ).log"
 {
-  echo "# SEQREF-V07XRSH v0.1 step=${STEP} utc=$(date -u +%FT%TZ)"
+  echo "# SEQREF-V07XRSH v0.2 step=${STEP} utc=$(date -u +%FT%TZ)"
   echo "# host=$(hostname) head=$(git rev-parse HEAD 2>/dev/null || echo none)"
   echo "# python=$(${PY} -c 'import sys; print(sys.version.split()[0])')"
   printf '# cmd='; printf '%q ' "${CMD[@]}"; echo
