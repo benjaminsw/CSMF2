@@ -1,4 +1,4 @@
-# SEQREF-V07XRST v0.11 -- scripts.v07xr.v07xr_selftest
+# SEQREF-V07XRST v0.12 -- scripts.v07xr.v07xr_selftest
 # LIFETIME: KEEP
 # =============================================================================
 # Purpose: T1 of SEQREF-MRI-V07XR-IMPL v0.2 (LudWiki 278). Synthetic tests,
@@ -179,9 +179,22 @@
 #   H5 a wrong calibration hash is refused before any check runs.
 #   Fixture-bound checks (A2-A5, A8, A9) need the registered P3 parent and
 #   real data: host only.
+# g3r checks (G3 same-device resume; `--device`, default cpu):
+#   R1 an uninterrupted 3-epoch RealNVP fixture fit on the given device is
+#      the reference; R2 the two C2 crash points (staging the epoch-2
+#      resume file; after staging, before the epoch-2 ledger commit) are
+#      run on the SAME device and resumed. The resumed run must equal the
+#      reference EXACTLY in result, weights_state_sha256, optimizer_sha256,
+#      patience, selection, epoch, step and the saved RNG states (python,
+#      numpy, torch CPU, torch CUDA). No tolerance: on divergence the first
+#      differing state path is reported and the check fails.
 # CONVENTION: logger.error + V07XRSTError(code); exit 0 PASS / 2 failure.
 #   No fallback, no mock, no placeholder, no silent pass.
 # Changelog
+#   v0.12 (2026-12-01): part g3r -- same-device exact resume (G3) with
+#     `--device` (default cpu; cuda refused if unavailable); exact
+#     comparison of result, weights, optimiser, patience, selection,
+#     epoch, step and saved RNG states; first differing state reported.
 #   v0.11 (2026-12-01): part g2 (H1-H5) for the G2 Class-A checker
 #     v07xr_implcheck v0.1 (scoped builder swap, A6 group binding, bound
 #     check, restoration after failure, calibration binding).
@@ -231,10 +244,10 @@ from seqref_mri.src import free_flow_runtime as ffr
 
 logger = logging.getLogger("seqref_mri.v07xr_selftest")
 
-__version__ = "0.11"
+__version__ = "0.12"
 __abbr__ = "SEQREF-V07XRST"
 
-PARTS = ("g0a", "g0b", "g0c", "g0d", "g0e", "g2")
+PARTS = ("g0a", "g0b", "g0c", "g0d", "g0e", "g2", "g3r")
 REL_TOL = 1e-10
 TRAIN_REL = "knee_singlecoil_train/singlecoil_train"
 VAL_REL = "knee_singlecoil_val/singlecoil_val"
@@ -1579,6 +1592,80 @@ def run_g0e(keep: Path | None = None) -> None:
 
 
 # ---------------------------------------------------------------------------
+# g3r checks (same-device exact resume)
+# ---------------------------------------------------------------------------
+def first_diff(a, b, path: str = "") -> str | None:
+    """Path of the first difference between two JSON-like values."""
+    if type(a) is not type(b):
+        return f"{path or '/'}: type {type(a).__name__} != {type(b).__name__}"
+    if isinstance(a, dict):
+        for k in sorted(set(a) | set(b)):
+            if k not in a or k not in b:
+                return f"{path}/{k}: missing on one side"
+            d = first_diff(a[k], b[k], f"{path}/{k}")
+            if d:
+                return d
+        return None
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return f"{path}: length {len(a)} != {len(b)}"
+        for i, (x, y) in enumerate(zip(a, b)):
+            d = first_diff(x, y, f"{path}[{i}]")
+            if d:
+                return d
+        return None
+    return None if a == b else f"{path}: {a!r} != {b!r}"
+
+
+def _resume_view(res: dict, body: dict) -> dict:
+    st = body["state"]
+    return {"result": res,
+            "weights_state_sha256": body["weights_state_sha256"],
+            "optimizer_sha256": body["optimizer_sha256"],
+            "patience": st["patience"], "selection": st["selection"],
+            "epoch": st["epoch"], "step": st["step"], "rng": st["rng"]}
+
+
+def run_g3r(device: str) -> None:
+    from seqref_mri.scripts.v07xr import v07xr_train as TR
+    if str(device).startswith("cuda"):
+        check(torch.cuda.is_available(), "CUDA_UNAVAILABLE", device)
+    root = Path(tempfile.mkdtemp(prefix="v07xr_g3r_"))
+    try:
+        w = make_world(root)
+        man = s1_s2_manifest(w, root / "split")
+        w["split_sha"] = man["digest"]
+        _, w["calib_sha"], _ = _calib(w, root / "split", man["digest"],
+                                      root / "calib")
+        cfg = _cfg(TR, w, root, "ref", device=device)
+        ref = _resume_view(TR.Run(cfg).run(),
+                           _last_commit(Path(cfg.run_dir)))
+        logger.info("[%s] R1: reference fit on %s, result %s", __abbr__,
+                    device, ref["result"])
+        for name, point, nth in (("crashA", "stage:tmp_fsynced", 12),
+                                 ("crashB", "commit:before_ledger", 3)):
+            cfg = _cfg(TR, w, root, name, device=device)
+            try:
+                TR.Run(cfg, hook=_crash_hook(point, nth)).run()
+                fail("R2_NO_CRASH", name)
+            except _Crash:
+                pass
+            check(_last_commit(Path(cfg.run_dir))["epoch"] == 1,
+                  "R2_LAST_COMMITTED", name)
+            got = _resume_view(TR.Run(cfg).run(),
+                               _last_commit(Path(cfg.run_dir)))
+            d = first_diff(ref, got)
+            check(d is None, "R2_RESUME_DIVERGED",
+                  f"{name} ({point}) on {device}: first difference {d}")
+            logger.info("[%s] R2 PASS (%s at %s on %s): resumed run equals "
+                        "the reference exactly (result, weights, optimiser, "
+                        "patience, selection, epoch, step, RNG)", __abbr__,
+                        name, point, device)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # g2 checks (v07xr_implcheck)
 # ---------------------------------------------------------------------------
 G2_B = 5.229143865574003
@@ -1666,6 +1753,8 @@ def MD_build_alt(IC):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="v07xr_selftest")
     ap.add_argument("--part", choices=PARTS, required=True)
+    ap.add_argument("--device", default="cpu",
+                    help="g3r only: device for the resume check")
     ap.add_argument("--keep-figs", default=None,
                     help="g0e: copy the synthetic figures here")
     a = ap.parse_args(argv)
@@ -1673,6 +1762,8 @@ def main(argv=None) -> int:
                         format="%(levelname)s %(name)s: %(message)s")
     torch.set_num_threads(1)
     try:
+        if a.device != "cpu" and a.part != "g3r":
+            fail("DEVICE_SCOPE", f"--device {a.device} applies to g3r only")
         if a.part == "g0a":
             run_g0a()
         elif a.part == "g0b":
@@ -1681,6 +1772,8 @@ def main(argv=None) -> int:
             run_g0c()
         elif a.part == "g0d":
             run_g0d()
+        elif a.part == "g3r":
+            run_g3r(a.device)
         elif a.part == "g2":
             run_g2()
         elif a.part == "g0e":
