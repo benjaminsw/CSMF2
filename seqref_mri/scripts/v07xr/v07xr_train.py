@@ -1,4 +1,4 @@
-# SEQREF-V07XRT v0.6 -- scripts.v07xr.v07xr_train
+# SEQREF-V07XRT v0.7 -- scripts.v07xr.v07xr_train
 # LIFETIME: KEEP
 # =============================================================================
 # Purpose: M5 of SEQREF-MRI-V07XR-IMPL v0.2 (LudWiki 278): one V07XR fit
@@ -64,6 +64,12 @@
 # CONVENTION: logger.error + V07XRTError(code, taxonomy). No fallback, no
 #   mock, no placeholder, no silent pass.
 # Changelog
+#   v0.7 (2026-12-02): G3 -- CUDA training runs and lambda probes set
+#     cudnn.deterministic=True and cudnn.benchmark=False before anything
+#     else (apply_cuda_determinism); the run identity records both. The
+#     G3 diagnostic showed cuDNN conv weight-gradient nondeterminism
+#     (first conditioner conv; Adam moments differ at 1e-15) breaking exact
+#     same-GPU resume; with these flags R0 and both resume cases passed.
 #   v0.6 (2026-12-01): fifth review -- probe mode has its own validation
 #     (check_probe_config: seed 101, no input lambda record, production
 #     allowed); run_probe streams one prepared batch at a time in the
@@ -130,7 +136,7 @@ from seqref_mri.src.flows import v03_objective as v03l
 
 logger = logging.getLogger("seqref_mri.v07xr_train")
 
-__version__ = "0.6"
+__version__ = "0.7"
 __abbr__ = "SEQREF-V07XRT"
 
 ARMS = {"nsf_alone": ("nsf", "standalone"),
@@ -216,6 +222,16 @@ def resolved_device(device: str) -> dict:
         out.update({"index": i, "name": torch.cuda.get_device_name(i),
                     "capability": list(torch.cuda.get_device_capability(i))})
     return out
+
+
+def apply_cuda_determinism(device: str) -> None:
+    """Exact same-GPU reproducibility (G3): deterministic cuDNN, no
+    autotuning. CPU runs are left unchanged."""
+    if torch.device(device).type == "cuda":
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        logger.info("[%s] CUDA determinism: cudnn.deterministic=True, "
+                    "cudnn.benchmark=False", __abbr__)
 
 
 def backend_identity() -> dict:
@@ -657,6 +673,7 @@ def load_selected(run_dir: Path, device: str = "cpu") -> dict:
 class Run:
     def __init__(self, cfg: TrainConfig, hook=None):
         check_config(cfg)
+        apply_cuda_determinism(cfg.device)
         self.cfg, self.hook = cfg, hook
         self.dir = Path(cfg.run_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -1000,6 +1017,7 @@ def run_probe(cfg: TrainConfig, out: Path) -> str:
     selected seed-101 nsf_alone parent (cfg.parent_run_dir). Publishes the
     M4 record (write-once) and returns its sha256."""
     check_probe_config(cfg)
+    apply_cuda_determinism(cfg.device)
     family, role = ARMS[cfg.arm]
     data = Data(cfg)
     data.train_ds.set_epoch(0)

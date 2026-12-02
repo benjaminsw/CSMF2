@@ -1,4 +1,4 @@
-# SEQREF-V07XRST v0.13 -- scripts.v07xr.v07xr_selftest
+# SEQREF-V07XRST v0.14 -- scripts.v07xr.v07xr_selftest
 # LIFETIME: KEEP
 # =============================================================================
 # Purpose: T1 of SEQREF-MRI-V07XR-IMPL v0.2 (LudWiki 278). Synthetic tests,
@@ -105,6 +105,10 @@
 #   C11 (v0.7) a validation loss that overflows (lam = 1e308) stops the
 #      run with VAL_NON_FINITE and a terminal ledger run_end with status
 #      numerical_failure; nothing is committed.
+#   C14 (v0.14) apply_cuda_determinism("cuda:0") sets
+#      cudnn.deterministic=True and cudnn.benchmark=False and
+#      backend_identity reports both; "cpu" leaves the flags unchanged.
+#      (Flag logic only; the CUDA reproducibility itself is g3r.)
 #   C12 (v0.9) a PRODUCTION-mode (fixture=False) seed-101 probe with no
 #      input lambda record runs and publishes its record; production
 #      training with the same empty record is refused (PRODUCTION_CONFIG);
@@ -200,6 +204,9 @@
 # CONVENTION: logger.error + V07XRSTError(code); exit 0 PASS / 2 failure.
 #   No fallback, no mock, no placeholder, no silent pass.
 # Changelog
+#   v0.14 (2026-12-02): C14 -- apply_cuda_determinism sets the cuDNN flags
+#     for a CUDA device and leaves them untouched for CPU; the backend
+#     identity reports them (M5 v0.7).
 #   v0.13 (2026-12-02, DRAFT for review): g3r diagnostics after the first
 #     CUDA divergence -- R0 repeats the uninterrupted reference (shows
 #     whether variation occurs without resuming); every differing state is
@@ -265,7 +272,7 @@ from seqref_mri.src import free_flow_runtime as ffr
 
 logger = logging.getLogger("seqref_mri.v07xr_selftest")
 
-__version__ = "0.13"
+__version__ = "0.14"
 __abbr__ = "SEQREF-V07XRST"
 
 PARTS = ("g0a", "g0b", "g0c", "g0d", "g0e", "g2", "g3r")
@@ -1168,6 +1175,7 @@ def run_g0c() -> None:
         c10_lambda_ratio(TR, w, root)
         c11_val_non_finite(TR, w, root)
         c12_c13_probe(TR, w, root)
+        c14_cuda_determinism(TR)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -1215,6 +1223,26 @@ def c11_val_non_finite(TR, w, root) -> None:
     expect_error(lambda: TR.Run(cfg).run(), TR.V07XRTError, "RUN_ENDED")
     logger.info("[%s] C11 PASS: overflowing validation loss -> terminal "
                 "run_end numerical_failure; restart refused", __abbr__)
+
+
+def c14_cuda_determinism(TR) -> None:
+    cd = torch.backends.cudnn
+    saved = (cd.deterministic, cd.benchmark)
+    try:
+        cd.deterministic, cd.benchmark = False, True
+        TR.apply_cuda_determinism("cpu")
+        check((cd.deterministic, cd.benchmark) == (False, True),
+              "C14_CPU_UNCHANGED", str((cd.deterministic, cd.benchmark)))
+        TR.apply_cuda_determinism("cuda:0")
+        b = TR.backend_identity()
+        check(cd.deterministic is True and cd.benchmark is False
+              and b["cudnn_deterministic"] is True
+              and b["cudnn_benchmark"] is False, "C14_CUDA_FLAGS", str(b))
+    finally:
+        cd.deterministic, cd.benchmark = saved
+    logger.info("[%s] C14 PASS: CUDA device sets deterministic cuDNN "
+                "without benchmark (recorded in the backend identity); CPU "
+                "leaves the flags unchanged", __abbr__)
 
 
 def c12_c13_probe(TR, w, root) -> None:
