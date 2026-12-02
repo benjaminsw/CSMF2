@@ -1,4 +1,4 @@
-# SEQREF-V07XRST v0.12 -- scripts.v07xr.v07xr_selftest
+# SEQREF-V07XRST v0.13 -- scripts.v07xr.v07xr_selftest
 # LIFETIME: KEEP
 # =============================================================================
 # Purpose: T1 of SEQREF-MRI-V07XR-IMPL v0.2 (LudWiki 278). Synthetic tests,
@@ -157,6 +157,11 @@
 #      NLL refused (METRIC_NON_FINITE); v0.6: finite inputs whose NMSE
 #      ratio overflows (tiny reference energy, large error) are refused
 #      (METRIC_NON_FINITE), not returned as inf.
+#   D3 (v0.13) g3r all_diffs: 60 differing list entries all reported;
+#      shared entries compared when lengths differ; signed zero reported.
+#   D4 (v0.13) g3r tensor report: +0.0 vs -0.0 -> bytes differ with zero
+#      numeric difference; identical tensors -> no report; dtype change
+#      reported.
 #   D2 (v0.10) M8 Table 1 on a declared fixture summary with mixed seeds
 #      (rnvp_on_nsf: s101 parent-only, s202 learned epoch 7): per-seed
 #      parameters (256.6* / 289.5), latency and selection, "*" footnote;
@@ -188,9 +193,25 @@
 #      patience, selection, epoch, step and the saved RNG states (python,
 #      numpy, torch CPU, torch CUDA). No tolerance: on divergence the first
 #      differing state path is reported and the check fails.
+#   v0.13: R0 runs a second uninterrupted reference on the same device and
+#      compares it the same way; all differing paths are reported, with a
+#      tensor-level comparison of the final resume files; the check fails
+#      at the end if R0 or any R2 differs; failures keep the work tree.
 # CONVENTION: logger.error + V07XRSTError(code); exit 0 PASS / 2 failure.
 #   No fallback, no mock, no placeholder, no silent pass.
 # Changelog
+#   v0.13 (2026-12-02, DRAFT for review): g3r diagnostics after the first
+#     CUDA divergence -- R0 repeats the uninterrupted reference (shows
+#     whether variation occurs without resuming); every differing state is
+#     reported, not only the first; the final resume files are compared
+#     tensor by tensor (model weights and Adam state: dtype, device, shape,
+#     original-byte equality, max |diff| and numeric differing count;
+#     param_groups) with the complete (untruncated) report
+#     written to diag_*.json in the work tree; the working directory is
+#     kept on failure (path logged) and removed on success.
+#     Review edits: all_diffs is uncapped and compares shared list entries
+#     when lengths differ; tensor reports separate byte equality from
+#     numeric difference; D3/D4 regression cases in g0d.
 #   v0.12 (2026-12-01): part g3r -- same-device exact resume (G3) with
 #     `--device` (default cpu; cuda refused if unavailable); exact
 #     comparison of result, weights, optimiser, patience, selection,
@@ -244,7 +265,7 @@ from seqref_mri.src import free_flow_runtime as ffr
 
 logger = logging.getLogger("seqref_mri.v07xr_selftest")
 
-__version__ = "0.12"
+__version__ = "0.13"
 __abbr__ = "SEQREF-V07XRST"
 
 PARTS = ("g0a", "g0b", "g0c", "g0d", "g0e", "g2", "g3r")
@@ -1297,6 +1318,35 @@ def run_g0d() -> None:
     logger.info("[%s] D1 PASS: refiner diagnostics, error-change identity, "
                 "undefined cosines, NMSE and non-finite refusal", __abbr__)
     d2_table_mixed_seeds()
+    d3_d4_diff_reporting()
+
+
+def d3_d4_diff_reporting() -> None:
+    """v0.13 regression cases for the g3r difference reports."""
+    a = {"v": list(range(60))}
+    b = {"v": [x + 1 for x in range(60)]}
+    d = all_diffs(a, b)
+    check(len(d) == 60, "D3_UNCAPPED", str(len(d)))
+    d = all_diffs({"v": [1, 2, 3]}, {"v": [9, 2]})
+    check(d == ["/v: length 3 != 2", "/v[0]: 1 != 9"], "D3_SHARED", str(d))
+    check(all_diffs(0.0, -0.0) == ["/: 0.0 != -0.0"], "D3_SIGNED_ZERO",
+          str(all_diffs(0.0, -0.0)))
+    logger.info("[%s] D3 PASS: 60 of 60 differences reported; shared "
+                "entries compared when lengths differ; 0.0 vs -0.0 "
+                "reported", __abbr__)
+    z = torch.tensor([0.0, 1.0])
+    nz = torch.tensor([-0.0, 1.0])
+    r = _tensor_report(z, nz)
+    check(r is not None and r["bytes_equal"] is False
+          and r["n_elems_bytes_differ"] == 1 and r["max_abs_diff"] == 0.0
+          and r["n_differ_numeric"] == 0, "D4_BYTES", str(r))
+    check(_tensor_report(z, z.clone()) is None, "D4_EQUAL", "")
+    r = _tensor_report(z, z.double())
+    check(r is not None and r["dtype"] == ["torch.float32", "torch.float64"]
+          and r["max_abs_diff"] == 0.0, "D4_DTYPE", str(r))
+    logger.info("[%s] D4 PASS: +0.0 vs -0.0 reported (bytes differ, numeric "
+                "0); identical tensors give no report; dtype change "
+                "reported", __abbr__)
 
 
 def d2_table_mixed_seeds() -> None:
@@ -1594,6 +1644,97 @@ def run_g0e(keep: Path | None = None) -> None:
 # ---------------------------------------------------------------------------
 # g3r checks (same-device exact resume)
 # ---------------------------------------------------------------------------
+def all_diffs(a, b, path: str = "", out: list | None = None) -> list:
+    """Every differing path between two JSON-like values."""
+    out = [] if out is None else out
+    if type(a) is not type(b):
+        out.append(f"{path or '/'}: type {type(a).__name__} != "
+                   f"{type(b).__name__}")
+    elif isinstance(a, dict):
+        for k in sorted(set(a) | set(b)):
+            if k not in a or k not in b:
+                out.append(f"{path}/{k}: missing on one side")
+            else:
+                all_diffs(a[k], b[k], f"{path}/{k}", out)
+    elif isinstance(a, list):
+        if len(a) != len(b):
+            out.append(f"{path}: length {len(a)} != {len(b)}")
+        for i, (x, y) in enumerate(zip(a, b)):     # shared entries too
+            all_diffs(x, y, f"{path}[{i}]", out)
+    elif a != b or repr(a) != repr(b):            # repr: 0.0 vs -0.0
+        out.append(f"{path or '/'}: {a!r} != {b!r}")
+    return out
+
+
+def _resume_file(run_dir: Path):
+    body = _last_commit(run_dir)
+    name = body["retained"]["resume"]["name"]
+    return torch.load(run_dir / "store" / name, weights_only=False)
+
+
+_INT_VIEW = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+
+def _raw_ints(t):
+    """Same-width integer view of the original bytes (CPU, contiguous)."""
+    t = t.detach().to("cpu").contiguous().reshape(-1)
+    return t.view(_INT_VIEW[t.element_size()])
+
+
+def _tensor_report(a, b) -> dict | None:
+    """None only if dtype, device, shape AND original bytes are equal.
+    Numeric difference (float64) and byte equality are reported apart
+    (e.g. +0.0 vs -0.0: numeric 0, bytes differ)."""
+    rep = {"dtype": [str(a.dtype), str(b.dtype)],
+           "device": [str(a.device), str(b.device)],
+           "shape": [list(a.shape), list(b.shape)]}
+    same_meta = (a.dtype == b.dtype and a.device == b.device
+                 and a.shape == b.shape)
+    if a.dtype == b.dtype and a.shape == b.shape:
+        ia, ib = _raw_ints(a), _raw_ints(b)
+        rep["bytes_equal"] = bool(torch.equal(ia, ib))
+        rep["n_elems_bytes_differ"] = int((ia != ib).sum())
+    else:
+        rep["bytes_equal"] = False
+    if a.shape == b.shape:
+        x, y = a.detach().cpu().double(), b.detach().cpu().double()
+        d = (x - y).abs()
+        rep["max_abs_diff"] = float(d.max()) if d.numel() else 0.0
+        rep["n_differ_numeric"] = int((d != 0).sum())
+        rep["numel"] = int(d.numel())
+    if same_meta and rep["bytes_equal"]:
+        return None
+    return rep
+
+
+def compare_resume(ref_dir: Path, got_dir: Path) -> dict:
+    """Tensor-level comparison of two runs' final resume files."""
+    a, b = _resume_file(ref_dir), _resume_file(got_dir)
+    out = {"model": {}, "optimizer_state": {}, "optimizer_param_groups":
+           all_diffs(a["optimizer"]["param_groups"],
+                     b["optimizer"]["param_groups"])}
+    for k in sorted(set(a["model"]) | set(b["model"])):
+        r = (_tensor_report(a["model"][k], b["model"][k])
+             if k in a["model"] and k in b["model"] else "missing")
+        if r:
+            out["model"][k] = r
+    sa, sb = a["optimizer"]["state"], b["optimizer"]["state"]
+    for pid in sorted(set(sa) | set(sb)):
+        for name in sorted(set(sa.get(pid, {})) | set(sb.get(pid, {}))):
+            va, vb = sa.get(pid, {}).get(name), sb.get(pid, {}).get(name)
+            key = f"{pid}/{name}"
+            if isinstance(va, torch.Tensor) and isinstance(vb, torch.Tensor):
+                r = _tensor_report(va, vb)
+            else:
+                r = (None if va == vb and repr(va) == repr(vb)
+                     else {"values": [repr(va), repr(vb)]})
+            if r:
+                out["optimizer_state"][key] = r
+    out["n_model_tensors_differ"] = len(out["model"])
+    out["n_optimizer_entries_differ"] = len(out["optimizer_state"])
+    return out
+
+
 def first_diff(a, b, path: str = "") -> str | None:
     """Path of the first difference between two JSON-like values."""
     if type(a) is not type(b):
@@ -1631,6 +1772,33 @@ def run_g3r(device: str) -> None:
     if str(device).startswith("cuda"):
         check(torch.cuda.is_available(), "CUDA_UNAVAILABLE", device)
     root = Path(tempfile.mkdtemp(prefix="v07xr_g3r_"))
+    failures = []
+
+    def compare(label: str, ref_view, ref_dir, got_view, got_dir) -> None:
+        diffs = all_diffs(ref_view, got_view)
+        if not diffs:
+            logger.info("[%s] %s PASS on %s: equal to the reference exactly "
+                        "(result, weights, optimiser, patience, selection, "
+                        "epoch, step, RNG)", __abbr__, label, device)
+            return
+        tens = compare_resume(ref_dir, got_dir)
+        rpt = root / f"diag_{label.split()[0]}_{got_dir.name}.json"
+        rpt.write_text(json.dumps({"label": label, "device": device,
+                                   "paths": diffs, "tensors": tens},
+                                  indent=1, default=str))
+        logger.error("[%s] %s DIVERGED on %s: %d differing paths "
+                     "(first 20 shown; all in %s): %s", __abbr__, label,
+                     device, len(diffs), rpt.name, diffs[:20])
+        logger.error("[%s] %s: %d model tensors and %d optimizer entries "
+                     "differ; param_groups diffs %s; optimizer entries %s; "
+                     "full report %s", __abbr__, label,
+                     tens["n_model_tensors_differ"],
+                     tens["n_optimizer_entries_differ"],
+                     tens["optimizer_param_groups"],
+                     json.dumps(dict(list(tens["optimizer_state"].items())
+                                     [:6]), default=str), rpt)
+        failures.append(label)
+
     try:
         w = make_world(root)
         man = s1_s2_manifest(w, root / "split")
@@ -1640,8 +1808,14 @@ def run_g3r(device: str) -> None:
         cfg = _cfg(TR, w, root, "ref", device=device)
         ref = _resume_view(TR.Run(cfg).run(),
                            _last_commit(Path(cfg.run_dir)))
+        ref_dir = Path(cfg.run_dir)
         logger.info("[%s] R1: reference fit on %s, result %s", __abbr__,
                     device, ref["result"])
+        cfg0 = _cfg(TR, w, root, "ref_repeat", device=device)
+        rep0 = _resume_view(TR.Run(cfg0).run(),
+                            _last_commit(Path(cfg0.run_dir)))
+        compare("R0 (repeat uninterrupted)", ref, ref_dir, rep0,
+                Path(cfg0.run_dir))
         for name, point, nth in (("crashA", "stage:tmp_fsynced", 12),
                                  ("crashB", "commit:before_ledger", 3)):
             cfg = _cfg(TR, w, root, name, device=device)
@@ -1654,14 +1828,15 @@ def run_g3r(device: str) -> None:
                   "R2_LAST_COMMITTED", name)
             got = _resume_view(TR.Run(cfg).run(),
                                _last_commit(Path(cfg.run_dir)))
-            d = first_diff(ref, got)
-            check(d is None, "R2_RESUME_DIVERGED",
-                  f"{name} ({point}) on {device}: first difference {d}")
-            logger.info("[%s] R2 PASS (%s at %s on %s): resumed run equals "
-                        "the reference exactly (result, weights, optimiser, "
-                        "patience, selection, epoch, step, RNG)", __abbr__,
-                        name, point, device)
-    finally:
+            compare(f"R2 {name} ({point})", ref, ref_dir, got,
+                    Path(cfg.run_dir))
+        check(not failures, "G3R_DIVERGED",
+              f"{failures} on {device}; see the tensor reports above")
+    except BaseException:
+        logger.error("[%s] g3r failed or interrupted; work tree kept: %s",
+                     __abbr__, root.resolve())
+        raise
+    else:
         shutil.rmtree(root, ignore_errors=True)
 
 
